@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -267,8 +268,10 @@ public class AudioService extends MediaBrowserServiceCompat {
     private FlutterEngine flutterEngine;
     private AudioServiceConfig config;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private MediaSessionCompat mediaSession;
     private MediaSessionCallback mediaSessionCallback;
+    private Runnable foregroundTimeoutRunnable;
     private List<MediaControl> controls = new ArrayList<>();
     private List<NotificationCompat.Action> nativeActions = new ArrayList<>();
     private List<PlaybackStateCompat.CustomAction> customActions = new ArrayList<>();
@@ -324,6 +327,12 @@ public class AudioService extends MediaBrowserServiceCompat {
 
         PowerManager pm = (PowerManager)getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, AudioService.class.getName());
+        
+        // Initialize WifiLock for streaming audio
+        WifiManager wifiManager = (WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wifiManager != null) {
+            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, AudioService.class.getName());
+        }
 
         // Get max available VM memory, exceeding this amount will throw an
         // OutOfMemory exception. Stored in kilobytes as LruCache takes an
@@ -379,6 +388,8 @@ public class AudioService extends MediaBrowserServiceCompat {
         //     notificationManager.cancel(NOTIFICATION_ID);
         // }
         releaseWakeLock();
+        releaseWifiLock();
+        cancelForegroundTimeout();
         instance = null;
         notificationCreated = false;
     }
@@ -708,19 +719,50 @@ public class AudioService extends MediaBrowserServiceCompat {
             mediaSession.setActive(true);
 
         acquireWakeLock();
+        acquireWifiLock();
+        cancelForegroundTimeout();
         mediaSession.setSessionActivity(contentIntent);
         internalStartForeground();
     }
 
     private void exitPlayingState() {
+        // Always release WiFi lock immediately when paused (don't wait for timeout)
+        // This allows the system to manage WiFi power while still supporting buffering
+        releaseWifiLock();
+        
         if (config.androidStopForegroundOnPause) {
             exitForegroundState();
+        } else if (config.androidForegroundTimeoutMinutes > 0) {
+            // Schedule timeout to exit foreground state
+            scheduleForegroundTimeout();
         }
     }
 
     private void exitForegroundState() {
         ServiceCompat.stopForeground(this, STOP_FOREGROUND_DETACH);
         releaseWakeLock();
+        cancelForegroundTimeout();
+    }
+
+    private void scheduleForegroundTimeout() {
+        cancelForegroundTimeout();
+        foregroundTimeoutRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!playing) {
+                    exitForegroundState();
+                }
+            }
+        };
+        long timeoutMillis = config.androidForegroundTimeoutMinutes * 60 * 1000L;
+        handler.postDelayed(foregroundTimeoutRunnable, timeoutMillis);
+    }
+
+    private void cancelForegroundTimeout() {
+        if (foregroundTimeoutRunnable != null) {
+            handler.removeCallbacks(foregroundTimeoutRunnable);
+            foregroundTimeoutRunnable = null;
+        }
     }
 
     private void internalStartForeground() {
@@ -736,6 +778,18 @@ public class AudioService extends MediaBrowserServiceCompat {
     private void releaseWakeLock() {
         if (wakeLock.isHeld())
             wakeLock.release();
+    }
+
+    private void acquireWifiLock() {
+        if (config.androidAcquireWifiLock && wifiLock != null && !wifiLock.isHeld()) {
+            wifiLock.acquire();
+        }
+    }
+
+    private void releaseWifiLock() {
+        if (wifiLock != null && wifiLock.isHeld()) {
+            wifiLock.release();
+        }
     }
 
     private void activateMediaSession() {
